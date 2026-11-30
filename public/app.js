@@ -10,6 +10,7 @@ const MONTH_SET = new Set(MONTHS.map(m => m[0]));
 const S1_MONTHS = new Set(['jan','feb','mar','apr','may','jun']);
 
 let OPDS = [];
+let currentUser = { authenticated: false }; // { authenticated, username, opd_code }
 let clCode = null, clDirty = false, clSaving = false;
 // State page Rekonsiliasi yang dipertahankan saat navigate ke rincian lalu kembali
 let rekState = { filterS1: 'all', filterS2: 'all', search: '', tableScroll: 0, pageScroll: 0 };
@@ -19,13 +20,19 @@ let rekapState = { search: '', tableScroll: 0, pageScroll: 0 };
 let rekapActive = false;
 let revealIOs = [];
 const app = document.getElementById('app');
+const USER_ICON_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>';
+const LOGOUT_ICON_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4h-9a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h9"/><path d="M10 12h11"/><path d="m17 8 4 4-4 4"/></svg>';
 
 /* ---------- helpers ---------- */
 async function api(url, opts = {}) {
   const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
   let data = {};
   try { data = await r.json(); } catch (e) {}
-  if (!r.ok) throw new Error(data.error || 'Terjadi kesalahan (' + r.status + ')');
+  if (!r.ok) {
+    const err = new Error(data.error || 'Terjadi kesalahan (' + r.status + ')');
+    err.status = r.status;
+    throw err;
+  }
   return data;
 }
 const loadOpds = () => api('/api/opds').then(d => (OPDS = d));
@@ -56,8 +63,57 @@ function loadingBlock(text) {
 function footer() {
   return `<footer class="foot">© 2026 Bidang Aset</footer>`;
 }
+async function logoutUser() {
+  try { await api('/api/user/logout', { method: 'POST' }); } catch (e) {}
+  currentUser = { authenticated: false };
+  location.hash = '#/login';
+}
+function wireUserMenu() {
+  document.addEventListener('click', e => {
+    const menu = document.querySelector('.user-menu');
+    if (!menu) return;
+    if (e.target.closest('.user-logout')) { e.preventDefault(); if (clDirty && !confirmLeave()) return; logoutUser(); return; }
+    if (e.target.closest('.user-btn')) {
+      const open = menu.classList.toggle('open');
+      menu.querySelector('.user-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
+      return;
+    }
+    if (!e.target.closest('.user-menu')) {
+      menu.classList.remove('open');
+      const b = menu.querySelector('.user-btn');
+      if (b) b.setAttribute('aria-expanded', 'false');
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    const menu = document.querySelector('.user-menu.open');
+    if (!menu) return;
+    menu.classList.remove('open');
+    const b = menu.querySelector('.user-btn');
+    if (b) b.setAttribute('aria-expanded', 'false');
+    if (b) b.focus();
+  });
+}
+
 function header(active) {
-  return `<header class="topbar">
+  const me = currentUser;
+  const own = me && me.opd_code ? OPDS.find(o => o.PBSubk === me.opd_code) : null;
+  const formLink = me && me.authenticated && me.opd_code
+    ? `<a href="#/opd/${encodeURIComponent(me.opd_code)}" class="nav-link ${active === 'form' ? 'on' : ''}">Isi Laporan</a>`
+    : '';
+  const accountBlock = me && me.authenticated
+    ? `<div class="user-menu">
+        <button class="user-btn" type="button" aria-expanded="false" aria-haspopup="menu" aria-label="Menu akun">${USER_ICON_SVG}</button>
+        <div class="user-dropdown" role="menu">
+          <div class="user-dd-head">
+            <b>${esc(me.username)}</b>
+            <span>${esc(own ? own.KetPBSubk : me.opd_code)}</span>
+          </div>
+          <button class="user-logout" type="button" role="menuitem">${LOGOUT_ICON_SVG} Keluar</button>
+        </div>
+      </div>`
+    : `<a href="#/login" class="nav-link nav-login ${active === 'login' ? 'on' : ''}">Masuk</a>`;
+  return `<a class="skip-link" href="#main">Langsung ke konten</a><header class="topbar">
     <a class="brand" href="#/">
       <span class="brand-mark">
         <svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Bidang Aset"><rect width="128" height="128" rx="24" fill="#111111"/><rect x="22" y="62" width="26" height="40" rx="5" fill="#FFD23F"/><rect x="54" y="40" width="26" height="62" rx="5" fill="#FFD23F"/><rect x="86" y="16" width="26" height="86" rx="5" fill="#E23A82"/></svg>
@@ -72,6 +128,8 @@ function header(active) {
       <a href="#/pp-pakai-habis" class="nav-link ${active === 'pp' ? 'on' : ''}">Laporan Manual</a>
       <a href="#/rekap" class="nav-link ${active === 'rekap' ? 'on' : ''}">SIMASET</a>
       <a href="#/rekonsiliasi" class="nav-link ${active === 'rekonsiliasi' ? 'on' : ''}">Rekonsiliasi</a>
+      ${formLink}
+      ${accountBlock}
     </nav>
   </header>`;
 }
@@ -91,31 +149,52 @@ function render() {
   else if (hash === '#/rekap') renderRekap();
   else if (hash.startsWith('#/rekonsiliasi/')) renderRekonsiliasiOpd(decodeURIComponent(hash.slice(15)));
   else if (hash === '#/rekonsiliasi') renderRekonsiliasi();
+  else if (hash === '#/login') renderLogin();
   else if (hash.startsWith('#/admin')) renderAdmin();
   else renderLanding();
+  if (!hash.startsWith('#/admin')) app.setAttribute('aria-busy', 'false'); // shell di-pain synchronously; admin mengelola aria-busy sendiri
+}
+
+/* ---------- PENGUMUMAN (popup di beranda) ---------- */
+async function maybeShowAnnouncement() {
+  try {
+    const a = await api('/api/announcement');
+    if (!a || !a.enabled || !a.message) return;
+    showAnnouncementPopup(a.message);
+  } catch (e) {}
+}
+
+function showAnnouncementPopup(message) {
+  document.getElementById('announce-popup')?.remove();
+  const ov = document.createElement('div');
+  ov.className = 'announce-overlay';
+  ov.id = 'announce-popup';
+  ov.innerHTML = `
+    <div class="announce-card" role="dialog" aria-modal="true" aria-labelledby="announce-title">
+      <span class="announce-kicker">PENGUMUMAN</span>
+      <h2 id="announce-title">Pengumuman</h2>
+      <p class="announce-text">${esc(message)}</p>
+      <button class="btn primary" id="announce-close" type="button">Tutup</button>
+    </div>`;
+  document.body.appendChild(ov);
+  const close = () => {
+    ov.remove();
+    document.removeEventListener('keydown', onKey);
+  };
+  const onKey = e => { if (e.key === 'Escape') close(); };
+  ov.addEventListener('click', e => { if (e.target === ov) close(); });
+  document.getElementById('announce-close').addEventListener('click', close);
+  document.addEventListener('keydown', onKey);
+  document.getElementById('announce-close').focus();
 }
 
 /* ---------- LANDING ---------- */
 async function renderLanding() {
   app.innerHTML = header('home') + `
-    <main class="wrap">
-      <section class="hero">
-        <div class="hero-copy">
-          <h1>Rekonsiliasi Persediaan<br>Tahun Anggaran <span>2026</span></h1>
-          <p class="hero-sub">Monitoring dan Rekonsiliasi data persediaan antara <b>SIMASET</b> dengan <b>Laporan Manual</b> pada setiap OPD/Sub Unit.</p>
-        </div>
-        <div class="opd-card card">
-          <label class="field-label" for="opd-input">Pilih OPD / Unit kamu</label>
-          <div class="opd-ac">
-            <input id="opd-input" class="input big" type="text" autocomplete="off" placeholder="Ketik nama / kode OPD…" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="opd-list">
-            <div id="opd-list" class="opd-list" role="listbox" aria-label="Daftar OPD" hidden></div>
-          </div>
-        </div>
-      </section>
-
+    <main class="wrap" id="main" tabindex="-1">
       <section class="prog card">
         <h2>Progres pengisian</h2>
-        <p class="prog-sub">Berapa OPD/Sub Unit yang sudah menyimpan <b>Laporan Manual</b>. angkanya diambil dari data yang tersimpan di aplikasi ini.</p>
+        <p class="prog-sub">Berapa persen dari semua komponen Laporan Manual — saldo awal, 12 bulan, dan 2 semester — yang sudah diisi, termasuk field berlabel <b>nihil</b>.</p>
         <div class="prog-body" id="prog-body">
           <div class="prog-state"><span class="spinner"></span>Memuat progres…</div>
         </div>
@@ -125,7 +204,7 @@ async function renderLanding() {
         <h2>Cara pakai</h2>
         <p class="howto-lead">Angka yang kamu isi berdasarkan <span class="src">Laporan Manual</span> OPD kamu.</p>
         <ol class="steps">
-          <li>Ketik <b>nama / kode OPD</b> kamu, lalu pilih dari daftar.</li>
+          <li>Login melalui menu navigasi dengan <b>username dan password</b> yang sama dengan aplikasi <b>SIMASET</b>.</li>
           <li>Isi <b>Saldo Awal 2026</b>.</li>
           <li>Isi <b>total penerimaan</b> tiap bulan (Jan–Des).</li>
           <li>Isi <b>total pengeluaran</b> tiap semester (S1 &amp; S2).</li>
@@ -143,6 +222,7 @@ async function renderLanding() {
     ${footer()}`;
 
   loadProgress();
+  maybeShowAnnouncement();
 
   const steps = document.querySelector('.steps');
   if (steps && 'IntersectionObserver' in window) {
@@ -163,110 +243,68 @@ async function renderLanding() {
       steps.classList.add('go');
     }, 1500);
   }
+}
 
-  const input = document.getElementById('opd-input');
-  const list = document.getElementById('opd-list');
-  let activeIdx = -1;
-  let docHandler = null;
-
-  const go = code => { if (clDirty && !confirmLeave()) return; location.hash = '#/opd/' + encodeURIComponent(code); };
-  const matches = q => {
-    const s = q.trim().toLowerCase();
-    if (!s) return OPDS;
-    return OPDS.filter(o => (o.KetPBSubk + ' ' + o.PBSubk).toLowerCase().includes(s));
-  };
-  const renderList = q => {
-    const items = matches(q);
-    const opening = list.hidden;
-    list.innerHTML = items.length
-      ? items.map((o, i) => `<li role="option" data-code="${esc(o.PBSubk)}" class="${i === activeIdx ? 'active' : ''}"><span class="opd-ac-name">${esc(o.KetPBSubk)}</span><span class="opd-ac-code">${esc(o.PBSubk)}</span></li>`).join('')
-      : '<li class="opd-empty">Tidak ada OPD cocok</li>';
-    list.hidden = false;
-    input.setAttribute('aria-expanded', 'true');
-    if (opening) list.classList.add('ac-enter');
-  };
-  const setActive = idx => {
-    const items = [...list.querySelectorAll('li[role=option]')];
-    if (!items.length) return;
-    activeIdx = (idx + items.length) % items.length;
-    items.forEach((li, i) => li.classList.toggle('active', i === activeIdx));
-    input.value = items[activeIdx].querySelector('.opd-ac-name').textContent;
-    items[activeIdx].scrollIntoView({ block: 'nearest' });
-  };
-  const hideList = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); };
-
-  try {
-    await loadOpds();
-  } catch (err) {
-    input.disabled = true;
-    input.placeholder = 'Gagal memuat daftar OPD';
-    return;
-  }
-
-  if (docHandler) document.removeEventListener('click', docHandler);
-  docHandler = e => { if (!e.target.closest('.opd-ac')) hideList(); };
-  document.addEventListener('click', docHandler);
-
-  input.addEventListener('input', () => { activeIdx = -1; renderList(input.value); });
-  input.addEventListener('focus', () => renderList(input.value));
-  input.addEventListener('keydown', e => {
-    const items = [...list.querySelectorAll('li[role=option]')];
-    if (e.key === 'ArrowDown') { e.preventDefault(); setActive(activeIdx + 1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(activeIdx - 1); }
-    else if (e.key === 'Enter') { e.preventDefault(); const cur = items[activeIdx >= 0 ? activeIdx : 0]; if (cur) go(cur.dataset.code); }
-    else if (e.key === 'Escape') hideList();
+/* ---------- LOGIN (halaman sendiri) ---------- */
+async function renderLogin() {
+  let me = { authenticated: false };
+  try { me = await api('/api/user/me'); } catch (e) {}
+  if (me.authenticated && me.opd_code) { location.hash = '#/opd/' + encodeURIComponent(me.opd_code); return; }
+  app.innerHTML = header('login') + `
+    <main class="wrap admin admin-auth" id="main" tabindex="-1">
+      <div class="card login-card">
+        <div class="login-head">
+          <span class="login-badge">PENGURUS</span>
+          <h1 class="login-title">Masuk</h1>
+          <p class="login-sub">Masuk dengan akun pengurus kamu, lalu isi <b>Laporan Manual</b> untuk OPD kamu.</p>
+        </div>
+        <form id="user-login-form" class="login-form">
+          <div class="login-field">
+            <label class="field-label" for="ul-user">Username</label>
+            <input type="text" id="ul-user" autocomplete="username" required placeholder="username">
+          </div>
+          <div class="login-field">
+            <label class="field-label" for="ul-pass">Password</label>
+            <input type="password" id="ul-pass" autocomplete="current-password" required placeholder="••••••••••">
+          </div>
+          <button type="submit" class="btn primary login-btn">Masuk</button>
+          <div class="save-msg" id="ul-msg" role="status" aria-live="polite"></div>
+        </form>
+      </div>
+    </main>` + footer();
+  document.getElementById('user-login-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const msg = document.getElementById('ul-msg');
+    msg.className = 'save-msg'; msg.textContent = 'Memeriksa…';
+    try {
+      const me2 = await api('/api/user/login', { method: 'POST', body: JSON.stringify({ username: document.getElementById('ul-user').value, password: document.getElementById('ul-pass').value }) });
+      currentUser = { authenticated: true, username: me2.username, opd_code: me2.opd_code };
+      location.hash = '#/opd/' + encodeURIComponent(me2.opd_code);
+    } catch (err) {
+      msg.className = 'save-msg err'; msg.textContent = err.message;
+    }
   });
-  list.addEventListener('mousedown', e => {
-    const li = e.target.closest('li[role=option]');
-    if (li) { e.preventDefault(); go(li.dataset.code); }
-  });
-  list.addEventListener('animationend', () => list.classList.remove('ac-enter'));
 }
 
 /* ---------- PROGRES PENGISIAN (beranda) ---------- */
-const hasEntryData = r => (Number(r.saldo_awal) || 0) > 0 || (Number(r.total_in) || 0) > 0 || (Number(r.total_out) || 0) > 0;
+const MONTH_KEYS = MONTHS.map(m => m[0]);
+const FIELDS_TOTAL = 15; // saldo awal + 12 bulan + 2 semester
+const fillFields = r => {
+  const nihil = (r && r.nihil) || {};
+  const saldo = Number(r.saldo_awal) || 0;
+  const months = Array.isArray(r.months) ? r.months : [];
+  const sem1 = Number(r.sem1) || 0;
+  const sem2 = Number(r.sem2) || 0;
+  let filled = (saldo > 0 || nihil.saldo_awal) ? 1 : 0;
+  months.forEach((v, i) => { if (Number(v) > 0 || nihil[MONTH_KEYS[i]]) filled++; });
+  if (sem1 > 0 || nihil.sem1) filled++;
+  if (sem2 > 0 || nihil.sem2) filled++;
+  return filled;
+};
 
-async function loadProgress() {
-  const body = document.getElementById('prog-body');
-  if (!body) return;
-  let rows;
-  try {
-    rows = await api('/api/statistik');
-  } catch (err) {
-    body.innerHTML = `<div class="prog-state err">Gagal memuat progres: ${esc(err.message)}</div>
-      <button type="button" class="btn ghost prog-retry">Coba lagi</button>`;
-    const retry = body.querySelector('.prog-retry');
-    if (retry) retry.addEventListener('click', loadProgress);
-    return;
-  }
-  const total = rows.length;
-  if (!total) {
-    body.innerHTML = '<div class="prog-state">Belum ada OPD terdaftar.</div>';
-    return;
-  }
-  const done = rows.filter(hasEntryData).length;
-  const pct = (done / total) * 100;
-  const pctTxt = pct.toFixed(1).replace('.', ',');
-
-  const ticks = rows.map((r, i) => `<i class="${hasEntryData(r) ? 'on' : ''}" style="--d:${Math.min(i * 5, 800)}ms"></i>`).join('');
-
-  body.innerHTML = `
-    <div class="prog-row">
-      <div class="prog-num"><span id="prog-pct">0,0</span><span class="prog-pct-sign">%</span></div>
-      <div class="prog-meter" role="progressbar" aria-label="Progres pengisian Laporan Manual" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" aria-valuetext="${pctTxt}% OPD sudah mengisi, ${fmtInt(done)} dari ${fmtInt(total)}">
-        <div class="prog-ticks">${ticks}</div>
-        <div class="prog-fill"><span></span></div>
-      </div>
-    </div>
-    <p class="prog-legend">
-      <span class="lg lg-done"></span><span>Sudah <b>${fmtInt(done)}</b></span>
-      <span class="lg lg-wait"></span><span>Belum <b>${fmtInt(total - done)}</b></span>
-      <span class="lg-note">dari ${fmtInt(total)} OPD/Sub Unit</span>
-      <span class="lg-ticks">1 kotak = 1 OPD</span>
-    </p>`;
-
+function animateProgressCard(body, pct, pctTxt, pctId) {
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const pctEl = document.getElementById('prog-pct');
+  const pctEl = document.getElementById(pctId);
   const sign = body.querySelector('.prog-pct-sign');
   const fillSpan = body.querySelector('.prog-fill span');
 
@@ -320,19 +358,74 @@ async function loadProgress() {
   requestAnimationFrame(step);
 }
 
+function renderProgressCard(body, rows) {
+  const total = rows.length;
+  const perOpd = rows.map(r => fillFields(r));
+  const totalFilled = perOpd.reduce((a, b) => a + b, 0);
+  const possible = total * FIELDS_TOTAL;
+  const pct = possible ? (totalFilled / possible) * 100 : 0;
+  const pctTxt = pct.toFixed(1).replace('.', ',');
+  const full = perOpd.filter(f => f === FIELDS_TOTAL).length;
+  const partial = perOpd.filter(f => f > 0 && f < FIELDS_TOTAL).length;
+  const empty = perOpd.filter(f => f === 0).length;
+
+  const ticks = perOpd.map((f, i) => `<i class="${f === FIELDS_TOTAL ? 'on' : f > 0 ? 'part' : ''}" style="--d:${Math.min(i * 5, 800)}ms"></i>`).join('');
+
+  body.innerHTML = `
+    <div class="prog-row">
+      <div class="prog-num"><span id="prog-pct">0,0</span><span class="prog-pct-sign">%</span></div>
+      <div class="prog-meter" role="progressbar" aria-label="Progres pengisian Laporan Manual" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" aria-valuetext="${pctTxt}% komponen Laporan Manual terisi, ${fmtInt(totalFilled)} dari ${fmtInt(possible)}">
+        <div class="prog-ticks">${ticks}</div>
+        <div class="prog-fill"><span></span></div>
+      </div>
+    </div>
+    <p class="prog-legend">
+      <span class="lg lg-done"></span><span>Sudah semua <b>${fmtInt(full)}</b></span>
+      <span class="lg lg-part"></span><span>Sebagian <b>${fmtInt(partial)}</b></span>
+      <span class="lg lg-wait"></span><span>Belum <b>${fmtInt(empty)}</b></span>
+      <span class="lg-note">dari ${fmtInt(total)} OPD/Sub Unit</span>
+      <span class="lg-ticks">1 kotak = 1 OPD</span>
+    </p>`;
+
+  animateProgressCard(body, pct, pctTxt, 'prog-pct');
+}
+
+async function loadProgress() {
+  const body = document.getElementById('prog-body');
+  if (!body) return;
+  let rows;
+  try {
+    rows = await api('/api/statistik');
+  } catch (err) {
+    body.innerHTML = `<div class="prog-state err">Gagal memuat progres: ${esc(err.message)}</div>
+      <button type="button" class="btn ghost prog-retry">Coba lagi</button>`;
+    const retry = body.querySelector('.prog-retry');
+    if (retry) retry.addEventListener('click', loadProgress);
+    return;
+  }
+  if (!rows.length) {
+    body.innerHTML = '<div class="prog-state">Belum ada OPD terdaftar.</div>';
+    return;
+  }
+  renderProgressCard(body, rows);
+}
+
 /* ---------- CHECKLIST ---------- */
 async function renderChecklist(code) {
   const opd = OPDS.find(o => o.PBSubk === code);
   if (!opd) {
-    app.innerHTML = header() + `<main class="wrap">
+    app.innerHTML = header('form') + `<main class="wrap" id="main" tabindex="-1">
       <div class="card error-state">OPD tidak ditemukan. <a href="#/">Kembali ke beranda</a></div>
     </main>` + footer();
     return;
   }
+  let me = { authenticated: false };
+  try { me = await api('/api/user/me'); } catch (e) {}
+  if (!me.authenticated) { location.hash = '#/login'; return; }
   clCode = code; clDirty = false; clSaving = false;
   window.removeEventListener('beforeunload', clUnload);
-  app.innerHTML = header() + `
-    <main class="wrap">
+  app.innerHTML = header('form') + `
+    <main class="wrap" id="main" tabindex="-1">
       <div class="cl-head">
         <a href="#/" class="btn ghost">← Kembali Ke Beranda</a>
         <div class="cl-title">
@@ -345,42 +438,64 @@ async function renderChecklist(code) {
       <div id="cl-body" class="cl-body">${loadingBlock('Memuat Laporan Manual…')}</div>
     </main>
     ${footer()}`;
+  const body = document.getElementById('cl-body');
+  if (me.opd_code !== code) { renderWrongOpd(body, opd, me, code); return; }
 
   try {
     const entry = await api('/api/opds/' + encodeURIComponent(code));
-    const body = document.getElementById('cl-body');
-    body.innerHTML = buildForm(entry);
+    const b2 = document.getElementById('cl-body');
+    if (!b2) return;
+    b2.innerHTML = buildForm(entry);
     attachFormListeners();
   } catch (err) {
-    document.getElementById('cl-body').innerHTML =
-      `<div class="card error-state">Gagal memuat data: ${esc(err.message)}.
+    const b3 = document.getElementById('cl-body');
+    if (!b3) return;
+    if (err.status === 401 || err.status === 403) { location.hash = '#/login'; return; }
+    b3.innerHTML = `<div class="card error-state">Gagal memuat data: ${esc(err.message)}.
         <div class="savebar"><button class="btn primary" onclick="location.reload()">Coba lagi</button></div></div>`;
   }
 }
 
+
+function renderWrongOpd(body, opd, me, code) {
+  const own = OPDS.find(o => o.PBSubk === me.opd_code);
+  body.innerHTML = `
+    <div class="card empty-state">
+      <b>Akun ini terdaftar untuk OPD lain.</b><br>
+      Akun: <b>${esc(me.username)}</b> · OPD: <b>${esc(own ? own.KetPBSubk : me.opd_code)}</b> (${esc(me.opd_code)})<br><br>
+      <button class="btn ghost" id="user-logout-btn" type="button">Keluar</button>
+      <a href="#/" class="back-link">Kembali ke beranda</a>
+    </div>`;
+  document.getElementById('user-logout-btn').addEventListener('click', () => logoutUser());
+}
+
 function buildForm(entry) {
   entry = entry || {};
-  const inRows = MONTHS.map(([k, label]) =>
-    `<div class="frow">
+  const nihilOn = (k) => !!(entry.nihil && entry.nihil[k]);
+  const hideNihil = (k) => !nihilOn(k) && Number(entry[k]) > 0;
+  const nihilRow = (k, label, cls, ariaLabel) =>
+    `<div class="frow${nihilOn(k) ? ' nihil-on' : ''}">
        <span class="frow-label">${label}</span>
-       <input type="text" inputmode="decimal" class="num big" data-field="${k}"
-         value="${fmtID(entry[k] || 0)}" aria-label="Total penerimaan ${label}">
-     </div>`).join('');
-  const outRows = SEMS.map(([k, label]) =>
-    `<div class="frow">
-       <span class="frow-label">${label}</span>
-       <input type="text" inputmode="decimal" class="num big" data-field="${k}"
-         value="${fmtID(entry[k] || 0)}" aria-label="Total pengeluaran ${label}">
-     </div>`).join('');
+       <div class="frow-input">
+         <input type="text" inputmode="decimal" class="num big" data-field="${k}"
+           value="${fmtID(entry[k] || 0)}" aria-label="${ariaLabel}"${nihilOn(k) ? ' disabled' : ''}>
+         <label class="nihil${hideNihil(k) ? ' hide' : ''}"><input type="checkbox" data-nihil="${k}"${nihilOn(k) ? ' checked' : ''}> Nihil</label>
+       </div>
+     </div>`;
+  const inRows = MONTHS.map(([k, label]) => nihilRow(k, label, 'num big', 'Total penerimaan ' + label)).join('');
+  const outRows = SEMS.map(([k, label]) => nihilRow(k, label, 'num big', 'Total pengeluaran ' + label)).join('');
 
   return `
     <section class="card cl-sec cl-awal">
       <h2 class="cl-sec-title awal">Saldo Awal</h2>
       <div class="frows">
-        <div class="frow">
+        <div class="frow${entry.nihil && entry.nihil.saldo_awal ? ' nihil-on' : ''}">
           <span class="frow-label">Saldo Awal 2026</span>
-          <input type="text" inputmode="decimal" class="num big" data-field="saldo_awal"
-            value="${fmtID(entry.saldo_awal || 0)}" aria-label="Saldo Awal 2026">
+          <div class="frow-input">
+            <input type="text" inputmode="decimal" class="num big" data-field="saldo_awal"
+              value="${fmtID(entry.saldo_awal || 0)}" aria-label="Saldo Awal 2026"${entry.nihil && entry.nihil.saldo_awal ? ' disabled' : ''}>
+            <label class="nihil${(!entry.nihil || !entry.nihil.saldo_awal) && Number(entry.saldo_awal) > 0 ? ' hide' : ''}"><input type="checkbox" data-nihil="saldo_awal"${entry.nihil && entry.nihil.saldo_awal ? ' checked' : ''}> Nihil</label>
+          </div>
         </div>
         <div class="frow">
           <span class="frow-label">Saldo Awal Juli <span class="auto-tag">otomatis</span></span>
@@ -418,6 +533,7 @@ function buildForm(entry) {
     <div class="savebar">
       <div id="save-msg" class="save-msg" role="status" aria-live="polite"></div>
       <div class="savebar-btns">
+        <button id="user-logout-btn" class="btn ghost" type="button">Keluar</button>
         <button id="save-btn" class="btn primary">Simpan</button>
       </div>
     </div>`;
@@ -452,18 +568,60 @@ function paintTotals() {
 function attachFormListeners() {
   document.querySelectorAll('#cl-body input[data-field]').forEach(inp => {
     inp.addEventListener('input', () => {
-      if (!inp.readOnly) {
+      if (!inp.readOnly && !inp.disabled) {
         inp.value = liveFormat(inp.value);
+        const cb = document.querySelector(`#cl-body input[data-nihil="${inp.dataset.field}"]`);
+        if (cb) {
+          const label = cb.closest('.nihil');
+          if (parseMoney(inp.value) > 0) {
+            if (cb.checked) {
+              cb.checked = false;
+              const frow = cb.closest('.frow');
+              if (frow) frow.classList.remove('nihil-on');
+            }
+            if (label) label.classList.add('hide');
+          } else if (label) {
+            label.classList.remove('hide');
+          }
+        }
         paintTotals();
         setDirty(true);
       }
     });
     inp.addEventListener('blur', () => {
-      if (!inp.readOnly) inp.value = fmtID(parseMoney(inp.value));
+      if (!inp.readOnly && !inp.disabled) inp.value = fmtID(parseMoney(inp.value));
+    });
+  });
+  document.querySelectorAll('#cl-body input[data-nihil]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      const field = cb.dataset.nihil;
+      const inp = document.querySelector(`#cl-body input[data-field="${field}"]`);
+      const frow = cb.closest('.frow');
+      if (cb.checked) {
+        if (inp) { inp.dataset.prevValue = inp.value; inp.value = '0'; inp.disabled = true; }
+        if (frow) frow.classList.add('nihil-on');
+      } else {
+        if (inp) {
+          inp.disabled = false;
+          const prev = inp.dataset.prevValue;
+          if (prev && prev !== '0' && prev !== '0,00') inp.value = prev; else inp.value = '0';
+          inp.dataset.prevValue = '';
+          const label = cb.closest('.nihil');
+          if (label) label.classList.toggle('hide', parseMoney(inp.value) > 0);
+          inp.focus();
+        }
+        if (frow) frow.classList.remove('nihil-on');
+      }
+      paintTotals();
+      setDirty(true);
     });
   });
   paintTotals();
   document.getElementById('save-btn').addEventListener('click', () => doSave());
+  document.getElementById('user-logout-btn').addEventListener('click', async () => {
+    if (clDirty && !confirmLeave()) return;
+    await logoutUser();
+  });
 }
 
 function clUnload(e) {
@@ -474,7 +632,7 @@ function confirmLeave() {
 }
 function guardHashNav(e) {
   const a = e.target.closest('a[href^="#"]');
-  if (a && clDirty && !confirmLeave()) e.preventDefault();
+  if (a && !a.classList.contains('skip-link') && clDirty && !confirmLeave()) e.preventDefault();
 }
 function setDirty(dirty) {
   clDirty = dirty;
@@ -496,6 +654,9 @@ async function doSave() {
   document.querySelectorAll('#cl-body input[data-field]').forEach(inp => {
     data[inp.dataset.field] = round2(parseMoney(inp.value));
   });
+  const nihil = {};
+  document.querySelectorAll('#cl-body input[data-nihil]').forEach(cb => { if (cb.checked) nihil[cb.dataset.nihil] = true; });
+  data.nihil = nihil;
   if (msg) { msg.className = 'save-msg'; msg.textContent = 'Menyimpan…'; }
   try {
     await api('/api/opds/' + encodeURIComponent(clCode), { method: 'PUT', body: JSON.stringify(data) });
@@ -504,9 +665,9 @@ async function doSave() {
     if (btn) { btn.textContent = 'Tersimpan ✓'; setTimeout(() => { btn.textContent = 'Simpan'; }, 2000); }
     setDirty(false);
   } catch (err) {
+    if (err.status === 401 || err.status === 403) { location.hash = '#/'; return; }
     if (msg) { msg.className = 'save-msg err'; msg.textContent = 'Gagal menyimpan: ' + err.message; }
   }
-  clSaving = false;
   if (btn) btn.disabled = false;
 }
 
@@ -519,7 +680,7 @@ const ICON_MINIMIZE = '<svg viewBox="0 0 24 24" width="18" height="18" fill="non
 
 async function renderStatistik() {
   app.innerHTML = header('pp') + `
-    <main class="wrap" id="stats-wrap">
+    <main class="wrap" id="main" tabindex="-1">
       <h1 class="page-title">Laporan Manual</h1>
       <p class="page-sub">Rekap data <b>Laporan Manual</b> seluruh OPD: penerimaan per bulan, pengeluaran per semester, dan saldo akhir.</p>
       <section class="card admin-summary">
@@ -535,7 +696,7 @@ async function renderStatistik() {
       </section>
     </main>
     ${footer()}`;
-  const wrap = document.getElementById('stats-wrap');
+  const wrap = document.getElementById('main');
   const fsBtn = document.getElementById('fs-btn');
   fsBtn.addEventListener('click', () => {
     const on = app.classList.toggle('full');
@@ -568,6 +729,13 @@ async function loadStatistik() {
   } catch (err) {
     el.innerHTML = `<div class="error-state">Gagal memuat: ${esc(err.message)}</div>`;
   }
+}
+
+// Sel bulan: badge "Nihil" (bukan angka 0,00) bila bulan itu dichecklist nihil
+function monthCell(s, v, i) {
+  const key = MONTH_KEYS[i];
+  if (s.nihil && s.nihil[key] === true) return `<td class="n nihil"><span class="badge nihil">Nihil</span></td>`;
+  return `<td class="n">${fmtID(v)}</td>`;
 }
 
 function renderSummary(sum) {
@@ -613,11 +781,11 @@ function renderSummary(sum) {
           <tr data-search="${esc((s.name + ' ' + s.code).toLowerCase())}">
             <td class="stick"><span class="opd-name">${esc(s.name)}</span><span class="sum-code">${esc(s.code)}${s.filled ? '' : '<span class="badge belum">Belum</span>'}</span></td>
             <td class="n saldo">${fmtID(s.saldo_awal)}</td>
-            ${s.months.slice(0, 6).map(v => `<td class="n">${fmtID(v)}</td>`).join('')}
+            ${s.months.slice(0, 6).map((v, i) => monthCell(s, v, i)).join('')}
             <td class="n tot-in">${fmtID(s.in_s1)}</td>
             <td class="n tot-in">${fmtID(s.total_s1_dgn)}</td>
             <td class="n saldo">${fmtID(s.saldo_juli)}</td>
-            ${s.months.slice(6).map(v => `<td class="n">${fmtID(v)}</td>`).join('')}
+            ${s.months.slice(6).map((v, i) => monthCell(s, v, i + 6)).join('')}
             <td class="n tot-in">${fmtID(s.in_s2)}</td>
             <td class="n tot-in">${fmtID(s.total_s2_dgn)}</td>
             <td class="n strong tot-in">${fmtID(s.total_in)}</td>
@@ -638,7 +806,7 @@ function renderSummary(sum) {
 /* ---------- REKAP BULANAN (sheet read-only, #/rekap) ---------- */
 async function renderRekap() {
   app.innerHTML = header('rekap') + `
-    <main class="wrap" id="rekap-wrap">
+    <main class="wrap" id="main" tabindex="-1">
       <h1 class="page-title">SIMASET</h1>
       <p class="page-sub">Data diambil langsung dari Database SIMASET</p>
       <div id="rekap-body">${loadingBlock('Memuat rekap…')}</div>
@@ -652,7 +820,7 @@ async function renderRekap() {
 async function renderRekapTable(isAdmin) {
   rekapActive = true;
   const body = document.getElementById('rekap-body');
-  const wrap = document.getElementById('rekap-wrap');
+  const wrap = document.getElementById('main');
   body.innerHTML = `
     <section class="card admin-summary">
       <div class="sum-head">
@@ -785,7 +953,7 @@ async function rekapPullOne(btn) {
 /* ---------- REKAP PER OPD (drill-down, #/rekap/:code) ---------- */
 async function renderRekapOpd(code) {
   app.innerHTML = header('rekap') + `
-    <main class="wrap">
+    <main class="wrap" id="main" tabindex="-1">
       <h1 class="page-title" id="rekapopd-title">${esc(code)}</h1>
       <p class="page-sub"><a href="#/rekap" class="back-link"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 18l-6-6 6-6"/></svg> Kembali ke SIMASET</a></p>
       <div id="rekapopd-body">${loadingBlock('Memuat…')}</div>
@@ -860,7 +1028,7 @@ function renderRekapOpdRows(r) {
 async function renderRekonsiliasi() {
   rekActive = true;
   app.innerHTML = header('rekonsiliasi') + `
-    <main class="wrap">
+    <main class="wrap" id="main" tabindex="-1">
       <div class="running" id="rek-running"></div>
       <h1 class="page-title">Rekonsiliasi</h1>
       <p class="page-sub">Perbandingan Data antara yang di input di <b>SIMASET</b> dengan <b>Laporan Manual</b> (PP Pakai Habis) Pengurus Barang.</p>
@@ -1059,7 +1227,7 @@ function buildRekDetail(d) {
 /* ---------- REKONSILIASI PER OPD (detail, #/rekonsiliasi/:code) ---------- */
 async function renderRekonsiliasiOpd(code) {
   app.innerHTML = header('rekonsiliasi') + `
-    <main class="wrap">
+    <main class="wrap" id="main" tabindex="-1">
       <h1 class="page-title" id="rekopd-title">${esc(code)}</h1>
       <p class="page-sub"><a href="#/rekonsiliasi" class="back-link"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 18l-6-6 6-6"/></svg> Kembali ke Rekonsiliasi</a></p>
       <div id="rekopd-body">${loadingBlock('Memuat…')}</div>
@@ -1115,7 +1283,7 @@ async function renderAdmin() {
 }
 function renderAdminLogin() {
   app.innerHTML = header() + `
-    <main class="wrap admin admin-auth">
+    <main class="wrap admin admin-auth" id="main" tabindex="-1">
       <div class="card login-card">
         <div class="login-head">
           <span class="login-badge">ADMIN</span>
@@ -1150,7 +1318,7 @@ function renderAdminLogin() {
 }
 async function renderAdminPanel() {
   app.innerHTML = header() + `
-    <main class="wrap admin">
+    <main class="wrap admin" id="main" tabindex="-1">
       <div class="admin-head">
         <div>
           <h1 class="page-title">Rekonsiliasi <span>SIMASET</span></h1>
@@ -1179,12 +1347,24 @@ async function renderAdminPanel() {
           <div class="save-msg" id="admin-msg" role="status" aria-live="polite"></div>
         </div>
       </div>
+      <div class="card announce-card">
+        <h2 class="announce-title">Pengumuman</h2>
+        <p class="admin-sub">Pengumuman ini tampil sebagai pop-up di beranda saat kunjungan, bila ditulis dan diaktifkan.</p>
+        <textarea id="announce-msg" class="announce-ta" rows="4" maxlength="2000" placeholder="Tulis pengumuman di sini…"></textarea>
+        <label class="announce-toggle"><input type="checkbox" id="announce-enabled"> Aktifkan pengumuman</label>
+        <div class="admin-actions">
+          <button class="btn primary" id="announce-save" type="button">Simpan Pengumuman</button>
+          <div class="save-msg" id="announce-out" role="status" aria-live="polite"></div>
+        </div>
+      </div>
     </main>` + footer();
   document.getElementById('admin-logout').addEventListener('click', async () => {
     try { await api('/api/admin/logout', { method: 'POST' }); } catch (e) {}
     renderAdminLogin();
   });
   document.getElementById('admin-save').addEventListener('click', saveAdmin);
+  loadAnnouncement();
+  document.getElementById('announce-save').addEventListener('click', saveAnnouncement);
   const searchEl = document.getElementById('opd-search-admin');
   searchEl.addEventListener('input', () => {
     const q = searchEl.value.trim().toLowerCase();
@@ -1226,6 +1406,32 @@ function updateAdminSelisih(code) {
   cell.classList.toggle('neg', sel < 0);
   cell.classList.toggle('zero', sel === 0);
 }
+async function loadAnnouncement() {
+  try {
+    const a = await api('/api/announcement');
+    const ta = document.getElementById('announce-msg');
+    const cb = document.getElementById('announce-enabled');
+    if (ta) ta.value = a.message || '';
+    if (cb) cb.checked = !!a.enabled;
+  } catch (e) {}
+}
+
+async function saveAnnouncement() {
+  const msg = document.getElementById('announce-out');
+  const btn = document.getElementById('announce-save');
+  const ta = document.getElementById('announce-msg');
+  const cb = document.getElementById('announce-enabled');
+  btn.disabled = true; msg.className = 'save-msg'; msg.textContent = 'Menyimpan…';
+  try {
+    const r = await api('/api/admin/announcement', { method: 'PUT', body: JSON.stringify({ message: ta.value, enabled: cb.checked }) });
+    msg.className = 'save-msg ok'; msg.textContent = 'Tersimpan ✓';
+    cb.checked = !!r.enabled;
+  } catch (err) {
+    msg.className = 'save-msg err'; msg.textContent = 'Gagal: ' + err.message;
+  }
+  btn.disabled = false;
+}
+
 async function saveAdmin() {
   const msg = document.getElementById('admin-msg');
   const btn = document.getElementById('admin-save');
@@ -1258,6 +1464,12 @@ async function saveOne(code) {
 /* ---------- boot ---------- */
 (async function init() {
   window.addEventListener('hashchange', render);
+  document.addEventListener('click', e => {
+    const sl = e.target.closest('.skip-link');
+    if (!sl) return;
+    e.preventDefault();
+    document.getElementById('main')?.focus();
+  });
   window.addEventListener('scroll', () => {
     if (rekActive) rekState.pageScroll = window.scrollY;
     if (rekapActive) rekapState.pageScroll = window.scrollY;
@@ -1289,10 +1501,12 @@ async function saveOne(code) {
   });
   try {
     await loadOpds();
+    try { currentUser = await api('/api/user/me'); } catch (e) { currentUser = { authenticated: false }; }
   } catch (e) {
     app.innerHTML = `<div class="boot-error">Gagal memuat aplikasi.<br>
       Pastikan server berjalan, lalu muat ulang halaman.</div>`;
     return;
   }
+  wireUserMenu();
   render();
 })();

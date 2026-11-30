@@ -60,6 +60,29 @@ function requireAdmin(req, res, next) {
   req.admin = obj;
   next();
 }
+// --- User auth (pengurus, per-OPD; token stateless sama seperti admin) ---
+function getUserToken(req) {
+  const c = req.headers.cookie || '';
+  const m = c.match(/(?:^|;\s*)user_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+function requireUser(req, res, next) {
+  const obj = adminVerify(getUserToken(req));
+  if (!obj || !obj.opd_code) return res.status(401).json({ error: 'Belum login pengurus' });
+  req.user = obj;
+  next();
+}
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt:${salt}:${crypto.scryptSync(pw, salt, 64).toString('hex')}`;
+}
+function verifyPassword(pw, stored) {
+  const parts = String(stored || '').split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const expected = Buffer.from(parts[2], 'hex');
+  const actual = crypto.scryptSync(pw, parts[1], 64);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
 
 async function ensureSchema() {
   await pool.query(`
@@ -77,6 +100,7 @@ async function ensureSchema() {
   await pool.query('ALTER TABLE entries ADD COLUMN IF NOT EXISTS saldo_awal NUMERIC(12,2) NOT NULL DEFAULT 0');
   await pool.query('ALTER TABLE entries ADD COLUMN IF NOT EXISTS saldo_awal_juli NUMERIC(12,2) NOT NULL DEFAULT 0');
   await pool.query('ALTER TABLE entries ADD COLUMN IF NOT EXISTS opname_simaset NUMERIC(12,2) NOT NULL DEFAULT 0');
+  await pool.query('ALTER TABLE entries ADD COLUMN IF NOT EXISTS nihil JSONB DEFAULT \'{}\'');
   for (const c of COLS) {
     await pool.query(`ALTER TABLE entries ALTER COLUMN ${c} TYPE NUMERIC(12,2)`);
   }
@@ -91,6 +115,25 @@ async function ensureSchema() {
       pulled_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
   `);
+  // tabel users: pengurus (1 akun per OPD) untuk login Laporan Manual
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      username TEXT PRIMARY KEY,
+      password_hash TEXT NOT NULL,
+      opd_code TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  // tabel announcement: pengumuman admin (1 baris, id=1)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS announcement (
+      id INTEGER PRIMARY KEY DEFAULT 1,
+      message TEXT NOT NULL DEFAULT '',
+      enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      updated_at TIMESTAMPTZ
+    )
+  `);
+  await pool.query("INSERT INTO announcement (id, message, enabled) VALUES (1, '', FALSE) ON CONFLICT (id) DO NOTHING");
 }
 
 app.use(express.json({ limit: '1mb' }));
@@ -99,7 +142,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.get('/api/opds', (req, res) => res.json(opdsByCode));
 
 // Isian satu OPD (total penerimaan per bulan + total pengeluaran per semester)
-app.get('/api/opds/:code', async (req, res) => {
+app.get('/api/opds/:code', requireUser, async (req, res) => {
+  if (req.user.opd_code !== req.params.code) return res.status(403).json({ error: 'Akun ini terdaftar untuk OPD lain' });
   try {
     const { rows } = await pool.query('SELECT * FROM entries WHERE opd_code = $1', [req.params.code]);
     res.json(rows[0] || null);
@@ -109,19 +153,24 @@ app.get('/api/opds/:code', async (req, res) => {
   }
 });
 
-app.put('/api/opds/:code', async (req, res) => {
+app.put('/api/opds/:code', requireUser, async (req, res) => {
   const code = req.params.code;
+  if (req.user.opd_code !== code) return res.status(403).json({ error: 'Akun ini terdaftar untuk OPD lain' });
   if (!opds.some(o => o.PBSubk === code)) return res.status(404).json({ error: 'OPD tidak ditemukan' });
   const num = v => { const n = Math.round((Number(v) + Number.EPSILON) * 100) / 100; return isFinite(n) ? Math.max(0, n) : 0; };
   const vals = {};
   for (const c of COLS) vals[c] = num(req.body[c]);
+  const rawNihil = (req.body && req.body.nihil && typeof req.body.nihil === 'object') ? req.body.nihil : {};
+  const nihil = {};
+  for (const c of ['saldo_awal', ...MONTHS, 'sem1', 'sem2']) if (rawNihil[c] === true) nihil[c] = true;
   try {
-    const values = COLS.map(c => vals[c]);
+    const cols = [...COLS, 'nihil'];
+    const values = [...COLS.map(c => vals[c]), JSON.stringify(nihil)];
     await pool.query(
-      `INSERT INTO entries (opd_code, ${COLS.join(', ')}, updated_at)
-       VALUES ($1, ${COLS.map((_, i) => '$' + (i + 2)).join(', ')}, $${COLS.length + 2})
+      `INSERT INTO entries (opd_code, ${cols.join(', ')}, updated_at)
+       VALUES ($1, ${cols.map((_, i) => '$' + (i + 2)).join(', ')}, $${cols.length + 2})
        ON CONFLICT (opd_code) DO UPDATE SET
-         ${COLS.map(c => `${c} = EXCLUDED.${c}`).join(', ')},
+         ${cols.map(c => `${c} = EXCLUDED.${c}`).join(', ')},
          updated_at = EXCLUDED.updated_at`,
       [code, ...values, new Date().toISOString()]
     );
@@ -158,10 +207,13 @@ app.get('/api/statistik', async (req, res) => {
       const stock_year = round2(saldo_awal + total_in - total_out);          // saldo awal + Jan-Des - (S1+S2)
       const opname = round2((r ? Number(r.opname_simaset) : 0) || 0);
       const selisih = round2(opname - stock_year);                           // Opname Simaset - Stock Opname Tahunan
+      const nihil = (r && r.nihil && typeof r.nihil === 'object') ? r.nihil : {};
+      const nihilCount = ['saldo_awal', ...MONTHS, 'sem1', 'sem2'].filter(c => nihil[c] === true).length;
       return {
         code: o.PBSubk,
         name: o.KetPBSubk,
-        filled: (total_in + total_out) > 0,
+        filled: nihilCount > 0 || (total_in + total_out) > 0,
+        nihil,
         saldo_awal,
         saldo_juli,
         months,
@@ -238,6 +290,49 @@ app.put('/api/admin/opname/:code', requireAdmin, async (req, res) => {
     res.json({ ok: true, opname_simaset: val });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Gagal menyimpan' }); }
 });
+// --- Pengumuman (1 baris, admin-only untuk tulis, publik untuk baca) ---
+app.get('/api/announcement', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT message, enabled FROM announcement WHERE id = 1');
+    const r = rows[0];
+    res.json({ enabled: !!(r && r.enabled), message: r ? r.message : '' });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Gagal memuat pengumuman' }); }
+});
+app.put('/api/admin/announcement', requireAdmin, async (req, res) => {
+  const raw = req.body && req.body.message;
+  const message = typeof raw === 'string' ? raw.trim().slice(0, 2000) : '';
+  const enabled = !!(req.body && req.body.enabled) && message.length > 0;
+  try {
+    await pool.query(
+      `INSERT INTO announcement (id, message, enabled, updated_at) VALUES (1, $1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET message = EXCLUDED.message, enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at`,
+      [message, enabled, new Date().toISOString()]
+    );
+    res.json({ ok: true, enabled, message });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Gagal menyimpan pengumuman' }); }
+});
+// --- User (pengurus): login untuk form Laporan Manual ---
+app.post('/api/user/login', async (req, res) => {
+  const u = (req.body && req.body.username) || '';
+  const p = (req.body && req.body.password) || '';
+  try {
+    const { rows } = await pool.query('SELECT username, password_hash, opd_code FROM users WHERE username = $1', [u]);
+    const row = rows[0];
+    if (!row || !verifyPassword(p, row.password_hash)) return res.status(401).json({ error: 'Username atau password salah' });
+    const token = adminSign({ user: row.username, opd_code: row.opd_code, exp: Date.now() + TOKEN_TTL });
+    res.setHeader('Set-Cookie', `user_token=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${Math.floor(TOKEN_TTL / 1000)}`);
+    res.json({ ok: true, username: row.username, opd_code: row.opd_code });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Gagal login' }); }
+});
+app.post('/api/user/logout', (req, res) => {
+  res.setHeader('Set-Cookie', 'user_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+app.get('/api/user/me', (req, res) => {
+  const obj = adminVerify(getUserToken(req));
+  res.json({ authenticated: !!obj, username: obj ? obj.user : null, opd_code: obj ? obj.opd_code : null });
+});
+
 
 // --- Tarik data dari sumber MSSQL (read-only). Data item-level → admin-only ---
 function mssqlGuard(req, res) { if (!isMssqlConfigured()) { res.status(503).json({ error: 'MSSQL sumber belum dikonfigurasi' }); return false; } return true; }
